@@ -3,6 +3,7 @@ from collections import deque
 from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence, SequenceStatus
 from nanovllm.engine.block_manager import BlockManager
+from nanovllm.engine.spec_decode import propose_ngram_draft
 
 
 class Scheduler:
@@ -13,6 +14,11 @@ class Scheduler:
         self.eos = config.eos
         self.block_size = config.kvcache_block_size
         self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
+        self.use_speculative_decoding = config.use_speculative_decoding
+        self.num_speculative_tokens = config.num_speculative_tokens
+        self.ngram_min = config.ngram_min
+        self.ngram_max = config.ngram_max
+        self.max_model_len = config.max_model_len
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
 
@@ -57,16 +63,24 @@ class Scheduler:
         # decode
         while self.running and len(scheduled_seqs) < self.max_num_seqs:
             seq = self.running.popleft()
-            while not self.block_manager.can_append(seq):
+            if self.use_speculative_decoding:
+                draft = propose_ngram_draft(seq, self.ngram_min, self.ngram_max, self.num_speculative_tokens, self.max_model_len)
+            else:
+                draft = []
+            # degrade speculation length under memory pressure rather than preempting
+            while draft and not self.block_manager.can_append(seq, len(draft)):
+                draft.pop()
+            while not self.block_manager.can_append(seq, len(draft)):
                 if self.running:
                     self.preempt(self.running.pop())
                 else:
                     self.preempt(seq)
                     break
             else:
-                seq.num_scheduled_tokens = 1
+                seq.num_scheduled_tokens = 1 + len(draft)
                 seq.is_prefill = False
-                self.block_manager.may_append(seq)
+                seq.draft_token_ids = draft
+                self.block_manager.may_append(seq, len(draft))
                 scheduled_seqs.append(seq)
         assert scheduled_seqs
         self.running.extendleft(reversed(scheduled_seqs))
@@ -78,15 +92,38 @@ class Scheduler:
         self.block_manager.deallocate(seq)
         self.waiting.appendleft(seq)
 
-    def postprocess(self, seqs: list[Sequence], token_ids: list[int], is_prefill: bool):
-        for seq, token_id in zip(seqs, token_ids):
-            self.block_manager.hash_blocks(seq)
-            seq.num_cached_tokens += seq.num_scheduled_tokens
-            seq.num_scheduled_tokens = 0
-            if is_prefill and seq.num_cached_tokens < seq.num_tokens:
-                continue
-            seq.append_token(token_id)
-            if (not seq.ignore_eos and token_id == self.eos) or seq.num_completion_tokens == seq.max_tokens:
-                seq.status = SequenceStatus.FINISHED
-                self.block_manager.deallocate(seq)
-                self.running.remove(seq)
+    def postprocess(self, seqs: list[Sequence], token_ids: list[list[int]], is_prefill: bool):
+        for seq, new_tokens in zip(seqs, token_ids):
+            if is_prefill:
+                self.block_manager.hash_blocks(seq)
+                seq.num_cached_tokens += seq.num_scheduled_tokens
+                seq.num_scheduled_tokens = 0
+                if seq.num_cached_tokens < seq.num_tokens:
+                    continue
+            else:
+                # new_tokens = 1..(1+num_draft) tokens accepted this step (ngram spec
+                # decode); truncate at the first token that finishes the sequence so
+                # it is always the last element once we apply it below.
+                for i, tok in enumerate(new_tokens):
+                    if (not seq.ignore_eos and tok == self.eos) or seq.num_completion_tokens + i + 1 == seq.max_tokens:
+                        new_tokens = new_tokens[:i + 1]
+                        break
+                # all but the last accepted token are now confirmed cached (their KV
+                # was computed this step, alongside the already-present last_token);
+                # the last one becomes the new pending/uncached token, just like a
+                # normal single-token decode step.
+                confirmed, bonus = new_tokens[:-1], new_tokens[-1]
+                for tok in confirmed:
+                    seq.append_token(tok)
+                seq.num_scheduled_tokens = len(confirmed) + 1
+                self.block_manager.hash_blocks(seq)
+                seq.num_cached_tokens += seq.num_scheduled_tokens
+                seq.num_scheduled_tokens = 0
+                self.block_manager.trim(seq, seq.num_blocks)
+                new_tokens = [bonus]
+            for token_id in new_tokens:
+                seq.append_token(token_id)
+                if (not seq.ignore_eos and token_id == self.eos) or seq.num_completion_tokens == seq.max_tokens:
+                    seq.status = SequenceStatus.FINISHED
+                    self.block_manager.deallocate(seq)
+                    self.running.remove(seq)
