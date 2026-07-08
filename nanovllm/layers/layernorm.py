@@ -19,7 +19,13 @@ class RMSNorm(nn.Module):
         x: torch.Tensor,
     ) -> torch.Tensor:
         orig_dtype = x.dtype
-        x = x.float()
+        # copy=True: when orig_dtype is already float32, `.float()`/`.to()` is a
+        # no-op that returns the *same* tensor object, so the in-place ops below
+        # would silently corrupt the caller's tensor (e.g. a `residual` alias
+        # captured right after this call). Forcing a copy makes this correct
+        # regardless of dtype; it's free when a real cast (e.g. bf16) already
+        # happens to allocate a new tensor.
+        x = x.to(torch.float32, copy=True)
         var = x.pow(2).mean(dim=-1, keepdim=True)
         x.mul_(torch.rsqrt(var + self.eps))
         x = x.to(orig_dtype).mul_(self.weight)
@@ -32,8 +38,8 @@ class RMSNorm(nn.Module):
         residual: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         orig_dtype = x.dtype
-        x = x.float().add_(residual.float())
-        residual = x.to(orig_dtype)
+        x = x.to(torch.float32, copy=True).add_(residual.float())
+        residual = x.to(orig_dtype, copy=True)
         var = x.pow(2).mean(dim=-1, keepdim=True)
         x.mul_(torch.rsqrt(var + self.eps))
         x = x.to(orig_dtype).mul_(self.weight)

@@ -21,6 +21,14 @@ class Scheduler:
         self.max_model_len = config.max_model_len
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
+        self.num_speculative_tokens_proposed = 0
+        self.num_speculative_tokens_accepted = 0
+
+    @property
+    def spec_decode_acceptance_rate(self) -> float:
+        if self.num_speculative_tokens_proposed == 0:
+            return 0.0
+        return self.num_speculative_tokens_accepted / self.num_speculative_tokens_proposed
 
     def is_finished(self):
         return not self.waiting and not self.running
@@ -113,6 +121,8 @@ class Scheduler:
                 # the last one becomes the new pending/uncached token, just like a
                 # normal single-token decode step.
                 confirmed, bonus = new_tokens[:-1], new_tokens[-1]
+                self.num_speculative_tokens_proposed += len(seq.draft_token_ids)
+                self.num_speculative_tokens_accepted += len(confirmed)
                 for tok in confirmed:
                     seq.append_token(tok)
                 seq.num_scheduled_tokens = len(confirmed) + 1
