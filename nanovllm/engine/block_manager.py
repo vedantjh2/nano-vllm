@@ -100,12 +100,25 @@ class BlockManager:
         seq.num_cached_tokens = 0
         seq.block_table.clear()
 
-    def can_append(self, seq: Sequence) -> bool:
-        return len(self.free_block_ids) >= (len(seq) % self.block_size == 1)
+    def can_append(self, seq: Sequence, num_draft_tokens: int = 0) -> bool:
+        required = (len(seq) + num_draft_tokens + self.block_size - 1) // self.block_size
+        return len(self.free_block_ids) >= required - len(seq.block_table)
 
-    def may_append(self, seq: Sequence):
-        if len(seq) % self.block_size == 1:
+    def may_append(self, seq: Sequence, num_draft_tokens: int = 0):
+        required = (len(seq) + num_draft_tokens + self.block_size - 1) // self.block_size
+        for _ in range(required - len(seq.block_table)):
             seq.block_table.append(self._allocate_block())
+
+    def trim(self, seq: Sequence, num_blocks: int):
+        """Release trailing blocks that were speculatively allocated for draft
+        tokens that ended up not being accepted, restoring len(block_table) ==
+        num_blocks for the sequence's actual (post-verification) length."""
+        while len(seq.block_table) > num_blocks:
+            block_id = seq.block_table.pop()
+            block = self.blocks[block_id]
+            block.ref_count -= 1
+            if block.ref_count == 0:
+                self._deallocate_block(block_id)
 
     def hash_blocks(self, seq: Sequence):
         start = seq.num_cached_tokens // self.block_size

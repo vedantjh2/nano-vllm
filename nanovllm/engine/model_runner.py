@@ -187,10 +187,75 @@ class ModelRunner:
         set_context(False, slot_mapping=slot_mapping, context_lens=context_lens, block_tables=block_tables)
         return input_ids, positions
 
+    def prepare_spec_decode(self, seqs: list[Sequence]):
+        input_ids = []
+        positions = []
+        cu_seqlens_q = [0]
+        cu_seqlens_k = [0]
+        max_seqlen_q = 0
+        max_seqlen_k = 0
+        slot_mapping = []
+        for seq in seqs:
+            start = len(seq) - 1
+            seqlen_q = seq.num_scheduled_tokens
+            end = start + seqlen_q
+            tokens = [seq.last_token] + seq.draft_token_ids
+            assert len(tokens) == seqlen_q
+            input_ids.extend(tokens)
+            positions.extend(range(start, end))
+            cu_seqlens_q.append(cu_seqlens_q[-1] + seqlen_q)
+            cu_seqlens_k.append(cu_seqlens_k[-1] + end)
+            max_seqlen_q = max(seqlen_q, max_seqlen_q)
+            max_seqlen_k = max(end, max_seqlen_k)
+            start_block = start // self.block_size
+            end_block = (end + self.block_size - 1) // self.block_size
+            for i in range(start_block, end_block):
+                slot_start = seq.block_table[i] * self.block_size
+                if i == start_block:
+                    slot_start += start % self.block_size
+                if i != end_block - 1:
+                    slot_end = seq.block_table[i] * self.block_size + self.block_size
+                else:
+                    slot_end = seq.block_table[i] * self.block_size + end - i * self.block_size
+                slot_mapping.extend(range(slot_start, slot_end))
+        block_tables = self.prepare_block_tables(seqs)
+        input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+        positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+        cu_seqlens_q = torch.tensor(cu_seqlens_q, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+        cu_seqlens_k = torch.tensor(cu_seqlens_k, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+        slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+        set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, None, block_tables, is_spec_decode=True)
+        return input_ids, positions
+
     def prepare_sample(self, seqs: list[Sequence]):
         temperatures = [seq.temperature for seq in seqs]
         temperatures = torch.tensor(temperatures, dtype=torch.float32, pin_memory=True).cuda(non_blocking=True)
         return temperatures
+
+    def prepare_spec_sample(self, seqs: list[Sequence]):
+        temperatures = []
+        for seq in seqs:
+            temperatures.extend([seq.temperature] * seq.num_scheduled_tokens)
+        temperatures = torch.tensor(temperatures, dtype=torch.float32, pin_memory=True).cuda(non_blocking=True)
+        return temperatures
+
+    def verify_spec_decode(self, seqs: list[Sequence], sampled: torch.Tensor) -> list[list[int]]:
+        sampled = sampled.tolist()
+        token_ids = []
+        offset = 0
+        for seq in seqs:
+            num_draft = seq.num_scheduled_tokens - 1
+            seq_sampled = sampled[offset:offset + num_draft + 1]
+            offset += num_draft + 1
+            accepted = []
+            for j in range(num_draft):
+                accepted.append(seq_sampled[j])
+                if seq_sampled[j] != seq.draft_token_ids[j]:
+                    break
+            else:
+                accepted.append(seq_sampled[num_draft])
+            token_ids.append(accepted)
+        return token_ids
 
     @torch.inference_mode()
     def run_model(self, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool):
@@ -211,11 +276,21 @@ class ModelRunner:
             graph.replay()
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
-    def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
-        input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
-        temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
-        logits = self.run_model(input_ids, positions, is_prefill)
-        token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
+    def run(self, seqs: list[Sequence], is_prefill: bool) -> list[list[int]]:
+        is_spec = not is_prefill and any(seq.num_scheduled_tokens > 1 for seq in seqs)
+        if is_prefill:
+            input_ids, positions = self.prepare_prefill(seqs)
+        elif is_spec:
+            input_ids, positions = self.prepare_spec_decode(seqs)
+        else:
+            input_ids, positions = self.prepare_decode(seqs)
+        temperatures = (self.prepare_spec_sample(seqs) if is_spec else self.prepare_sample(seqs)) if self.rank == 0 else None
+        logits = self.run_model(input_ids, positions, is_prefill or is_spec)
+        if self.rank == 0:
+            sampled = self.sampler(logits, temperatures)
+            token_ids = self.verify_spec_decode(seqs, sampled) if is_spec else [[tid] for tid in sampled.tolist()]
+        else:
+            token_ids = None
         reset_context()
         return token_ids
 
